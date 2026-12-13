@@ -1,5 +1,3 @@
-const HIGHLIGHT_VERSION = "11.11.1";
-const highlightLanguageLoads = new Map();
 const remoteHighlightLanguages = new Set([
   "apex", "arduino", "armasm", "clojure", "coffeescript", "d", "dart", "delphi", "django", "elixir", "elm",
   "erlang", "fsharp", "fortran", "glsl", "gradle", "groovy", "haskell", "hcl", "julia", "latex", "lisp",
@@ -100,31 +98,11 @@ export function highlightSource(content, language) {
   }
 }
 
+// Local hardening: grammars are never fetched from jsDelivr. A remote script
+// would run with full access to the API, and there is no SRI pinning. Languages
+// outside the bundle stay escaped plain text.
 export function ensureHighlightLanguage(language) {
-  if (window.hljs && window.hljs.getLanguage(language)) return Promise.resolve(true);
-  if (!remoteHighlightLanguages.has(language)) return Promise.resolve(false);
-  if (highlightLanguageLoads.has(language)) return highlightLanguageLoads.get(language);
-
-  const load = new Promise(function (resolve) {
-    const script = document.createElement("script");
-    const timeout = window.setTimeout(function () {
-      script.remove();
-      resolve(false);
-    }, 4000);
-    script.async = true;
-    script.src = `https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@${HIGHLIGHT_VERSION}/build/languages/${language}.min.js`;
-    script.addEventListener("load", function () {
-      window.clearTimeout(timeout);
-      resolve(Boolean(window.hljs && window.hljs.getLanguage(language)));
-    }, { once: true });
-    script.addEventListener("error", function () {
-      window.clearTimeout(timeout);
-      resolve(false);
-    }, { once: true });
-    document.head.appendChild(script);
-  });
-  highlightLanguageLoads.set(language, load);
-  return load;
+  return Promise.resolve(Boolean(window.hljs && window.hljs.getLanguage(language)));
 }
 
 export function getDiffHighlightLanguages() {

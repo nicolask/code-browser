@@ -23,13 +23,14 @@ import (
 )
 
 type options struct {
-	root      string
-	host      string
-	port      int
-	noOpen    bool
-	check     bool
-	nativeGit bool
-	help      bool
+	root       string
+	host       string
+	port       int
+	noOpen     bool
+	check      bool
+	nativeGit  bool
+	help       bool
+	allowHosts []string
 }
 
 func main() {
@@ -91,7 +92,7 @@ func run(arguments []string, stdout, stderr io.Writer) int {
 	defer listener.Close()
 
 	server := &http.Server{
-		Handler:           httpserver.New(work, repository),
+		Handler:           httpserver.HostGuard(allowedHosts(options), httpserver.New(work, repository)),
 		ReadHeaderTimeout: 10 * time.Second,
 		WriteTimeout:      5 * time.Minute,
 		IdleTimeout:       60 * time.Second,
@@ -156,18 +157,22 @@ func parseOptions(arguments []string) (options, error) {
 			result.check = true
 		case argument == "--native-git":
 			result.nativeGit = true
-		case argument == "--host" || argument == "--port":
+		case argument == "--host" || argument == "--port" || argument == "--allow-host":
 			if index+1 >= len(arguments) {
 				return options{}, fmt.Errorf("missing value for %s", argument)
 			}
 			index++
 			if argument == "--host" {
 				result.host = arguments[index]
+			} else if argument == "--allow-host" {
+				result.allowHosts = append(result.allowHosts, arguments[index])
 			} else if err := setPort(&result, arguments[index]); err != nil {
 				return options{}, err
 			}
 		case strings.HasPrefix(argument, "--host="):
 			result.host = strings.TrimPrefix(argument, "--host=")
+		case strings.HasPrefix(argument, "--allow-host="):
+			result.allowHosts = append(result.allowHosts, strings.TrimPrefix(argument, "--allow-host="))
 		case strings.HasPrefix(argument, "--port="):
 			if err := setPort(&result, strings.TrimPrefix(argument, "--port=")); err != nil {
 				return options{}, err
@@ -183,6 +188,16 @@ func parseOptions(arguments []string) (options, error) {
 		}
 	}
 	return result, nil
+}
+
+// allowedHosts lists the Host header names the server answers: the loopback
+// names, the bind address unless it is a wildcard, and every --allow-host.
+func allowedHosts(options options) []string {
+	hosts := []string{"127.0.0.1", "localhost", "::1"}
+	if options.host != "" && options.host != "0.0.0.0" && options.host != "::" {
+		hosts = append(hosts, options.host)
+	}
+	return append(hosts, options.allowHosts...)
 }
 
 func setPort(options *options, value string) error {
@@ -230,5 +245,5 @@ func openBrowser(url string) error {
 }
 
 func printUsage(output io.Writer) {
-	fmt.Fprintln(output, "Usage: code-browser [root] [--host HOST] [--port PORT] [--no-open] [--native-git] [--check]")
+	fmt.Fprintln(output, "Usage: code-browser [root] [--host HOST] [--port PORT] [--allow-host NAME]... [--no-open] [--native-git] [--check]")
 }
