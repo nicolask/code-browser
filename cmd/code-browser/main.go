@@ -91,8 +91,23 @@ func run(arguments []string, stdout, stderr io.Writer) int {
 	}
 	defer listener.Close()
 
+	// Local addition: linked worktrees of the same repository are served by
+	// this instance as well (?wt=<name>), with the same Git backend.
+	handler := httpserver.New(work, repository, httpserver.WithWorktrees(func(root string) (*workspace.Workspace, *gitrepo.Repository, error) {
+		worktreeRepository, err := gitrepo.Open(root, repositoryOptions...)
+		if err != nil {
+			return nil, nil, err
+		}
+		worktreeWork, err := workspace.New(root, workspace.WithCandidateProvider(worktreeRepository))
+		if err != nil {
+			return nil, nil, err
+		}
+		return worktreeWork, worktreeRepository, nil
+	}))
+	defer handler.Close()
+
 	server := &http.Server{
-		Handler:           httpserver.HostGuard(allowedHosts(options), httpserver.New(work, repository)),
+		Handler:           httpserver.HostGuard(allowedHosts(options), handler),
 		ReadHeaderTimeout: 10 * time.Second,
 		WriteTimeout:      5 * time.Minute,
 		IdleTimeout:       60 * time.Second,

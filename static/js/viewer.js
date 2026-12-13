@@ -1,4 +1,4 @@
-import { errorMessage, requestJson } from "./api.js";
+import { errorMessage, getWorktree, requestJson, withWorktree } from "./api.js";
 import { createFileIcon } from "./icons.js?v=20260727-14";
 import {
   ensureHighlightLanguage,
@@ -47,9 +47,11 @@ const DIFF_OVERVIEW_HIDE_DELAY = 500;
 
 let onNavigate = function () {};
 let onCloseDrawer = function () {};
+let onWorktreeLink = async function () {};
 let pdfJsPromise = null;
 let activeScrollState = null;
 let lastLocationKey = null;
+let holdLocation = false;
 
 function valuesMatch(left, right) {
   return JSON.stringify(left) === JSON.stringify(right);
@@ -58,6 +60,7 @@ function valuesMatch(left, right) {
 export function initViewer(callbacks) {
   onNavigate = callbacks.onNavigate;
   onCloseDrawer = callbacks.onCloseDrawer;
+  if (typeof callbacks.onWorktreeLink === "function") onWorktreeLink = callbacks.onWorktreeLink;
   els.restoreBars.addEventListener("click", revealChrome);
   els.fileSearchFloating.addEventListener("click", openActiveFileSearch);
   window.addEventListener("hashchange", openDeepLinkFromLocation);
@@ -86,11 +89,27 @@ function addOrSelectTab(tab) {
   return tab;
 }
 
-// Opens the file named in location.hash (see deeplink.js). Returns whether
-// the hash held a deep link.
-export function openDeepLinkFromLocation() {
+// Opens the file named in location.hash (see deeplink.js), switching to the
+// worktree the link names first. Returns whether the hash held a deep link.
+// A hash without one (#/path) means the instance root, so a plain link
+// always shows the same checkout whatever was selected before.
+export async function openDeepLinkFromLocation() {
   const link = parseDeepLink(window.location.hash);
   if (!link) return false;
+  if (link.worktree !== getWorktree()) {
+    // Tabs re-render while the switch reloads them; they must not rewrite
+    // the address the link just put there.
+    holdLocation = true;
+    try {
+      await onWorktreeLink(link.worktree);
+    } finally {
+      holdLocation = false;
+    }
+  }
+  if (!link.path) {
+    syncLocation(state.tabs.find(function (item) { return item.key === state.activeTab; }) || null, true);
+    return true;
+  }
   const key = `file:${link.path}`;
   const active = state.tabs.find(function (item) { return item.key === state.activeTab; });
   if (active && active.key === key && formatDeepLink(active.path, active.linkRange) === formatDeepLink(link.path, link.range)) return true;
@@ -98,13 +117,35 @@ export function openDeepLinkFromLocation() {
   return true;
 }
 
-function syncLocation(tab) {
-  const link = tab && tab.type === "file" ? formatDeepLink(tab.path, tab.linkRange) : "";
+// Called after the active worktree changed: every open tab is loaded again
+// from the newly selected checkout, so the same file can be compared across
+// worktrees by switching. Files missing there show as missing tabs.
+// The caller that switched because of a link leaves the address alone
+// (options.syncLocation === false); the link itself is already there.
+export async function reloadTabsForWorktree(options) {
+  const reloads = state.tabs.map(function (tab) {
+    if (tab.data && tab.data.kind === "pdf") releasePdfTab(tab);
+    // The old data belongs to the other checkout and must not stay visible.
+    tab.data = null;
+    tab.markdownCache = null;
+    tab.missing = false;
+    return loadTab(tab, true);
+  });
+  if (!options || options.syncLocation !== false) {
+    syncLocation(state.tabs.find(function (item) { return item.key === state.activeTab; }) || null);
+  }
+  await Promise.all(reloads);
+}
+
+function syncLocation(tab, replace) {
+  if (holdLocation) return;
+  const worktree = getWorktree();
+  const link = tab && tab.type === "file" ? formatDeepLink(tab.path, tab.linkRange, worktree) : formatDeepLink("", null, worktree);
   const current = window.location.hash;
-  const key = tab ? tab.key : null;
+  const key = `${worktree}\u0000${tab ? tab.key : ""}`;
   if (link !== current && (link || current)) {
     const url = link || `${window.location.pathname}${window.location.search}`;
-    if (link && current && key !== lastLocationKey) window.history.pushState(null, "", url);
+    if (!replace && link && current && key !== lastLocationKey) window.history.pushState(null, "", url);
     else window.history.replaceState(null, "", url);
   }
   lastLocationKey = key;
@@ -144,10 +185,12 @@ export async function openCommitDiff(commit, path) {
   closeDrawerOnPhone();
 }
 
+// The URL names the active worktree, so a refresh answer that arrives after a
+// worktree switch no longer matches and is dropped.
 function tabRequestUrl(tab) {
-  if (tab.type === "file") return `/api/file?path=${encodeURIComponent(tab.path)}`;
-  if (tab.diffKind === "working") return `/api/git/diff?path=${encodeURIComponent(tab.path)}&context=${encodeURIComponent(tab.diffContext || "full")}`;
-  return `/api/git/commit-diff?oid=${encodeURIComponent(tab.oid)}&path=${encodeURIComponent(tab.path)}&context=${encodeURIComponent(tab.diffContext || "full")}`;
+  if (tab.type === "file") return withWorktree(`/api/file?path=${encodeURIComponent(tab.path)}`);
+  if (tab.diffKind === "working") return withWorktree(`/api/git/diff?path=${encodeURIComponent(tab.path)}&context=${encodeURIComponent(tab.diffContext || "full")}`);
+  return withWorktree(`/api/git/commit-diff?oid=${encodeURIComponent(tab.oid)}&path=${encodeURIComponent(tab.path)}&context=${encodeURIComponent(tab.diffContext || "full")}`);
 }
 
 async function loadTab(tab, force) {
@@ -161,8 +204,14 @@ async function loadTab(tab, force) {
     tab.missing = false;
     if (tab.data.name) tab.label = tab.data.name;
   } catch (error) {
-    if (tab.type === "file" && error && error.status === 404) tab.missing = true;
-    else tab.error = errorMessage(error);
+    if (error && error.code === "worktree_not_found") {
+      tab.error = errorMessage(error);
+    } else if (tab.type === "file" && error && error.status === 404) {
+      tab.missing = true;
+      if (!tab.data) tab.error = "This file does not exist in the selected checkout.";
+    } else {
+      tab.error = errorMessage(error);
+    }
   }
   tab.loading = false;
   renderTabs();
@@ -506,7 +555,7 @@ function bindMarkdownToggle(tab) {
 }
 
 function mediaUrlFor(path) {
-  return `/api/media?path=${encodeURIComponent(path)}`;
+  return withWorktree(`/api/media?path=${encodeURIComponent(path)}`);
 }
 
 function renderMarkdownPreview(tab, data) {
@@ -789,7 +838,7 @@ function closeFileSearch(tab, scroller) {
 function renderMedia(tab, data) {
   const path = data.path || tab.path;
   const version = data.modifiedNs ? `&version=${encodeURIComponent(data.modifiedNs)}` : "";
-  const url = `/api/media?path=${encodeURIComponent(path)}${version}`;
+  const url = withWorktree(`/api/media?path=${encodeURIComponent(path)}${version}`);
   const label = escapeHtml(data.name || tab.label);
   if (!Number.isFinite(tab.mediaZoom)) tab.mediaZoom = 1;
   const viewer = data.kind === "pdf"

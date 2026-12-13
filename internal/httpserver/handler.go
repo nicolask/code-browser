@@ -11,16 +11,43 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/d0d0-the-bird/code-browser/internal/gitrepo"
 	"github.com/d0d0-the-bird/code-browser/internal/workspace"
+	"github.com/d0d0-the-bird/code-browser/internal/worktree"
 	webui "github.com/d0d0-the-bird/code-browser/static"
 )
 
 type Handler struct {
+	main scope
+
+	// Local addition: the linked worktrees of the root's repository are
+	// served by the same instance, selected per request with ?wt=<name>.
+	openWorktree OpenFunc
+	mu           sync.Mutex
+	worktrees    map[string]*scope
+}
+
+// scope is one checkout: its confined file view and its Git view.
+type scope struct {
+	name       string
 	workspace  *workspace.Workspace
 	repository *gitrepo.Repository
+}
+
+// OpenFunc opens the workspace and repository of a worktree directory.
+type OpenFunc func(root string) (*workspace.Workspace, *gitrepo.Repository, error)
+
+type Option func(*Handler)
+
+// WithWorktrees lets requests name a linked worktree of the root's
+// repository (?wt=<name>). Without it the parameter is rejected.
+func WithWorktrees(open OpenFunc) Option {
+	return func(handler *Handler) {
+		handler.openWorktree = open
+	}
 }
 
 type staticAsset struct {
@@ -67,8 +94,83 @@ const PageContentSecurityPolicy = "default-src 'none'; script-src 'self'; style-
 	"img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; worker-src 'self' blob:; " +
 	"manifest-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; object-src 'none'"
 
-func New(workspace *workspace.Workspace, repository *gitrepo.Repository) *Handler {
-	return &Handler{workspace: workspace, repository: repository}
+func New(workspace *workspace.Workspace, repository *gitrepo.Repository, options ...Option) *Handler {
+	handler := &Handler{main: scope{workspace: workspace, repository: repository}, worktrees: map[string]*scope{}}
+	for _, option := range options {
+		option(handler)
+	}
+	return handler
+}
+
+// Close releases the worktree scopes opened on demand.
+func (h *Handler) Close() {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for path, opened := range h.worktrees {
+		opened.workspace.Close()
+		delete(h.worktrees, path)
+	}
+}
+
+// worktreeEntries lists the checkouts this instance may serve.
+func (h *Handler) worktreeEntries() []worktree.Entry {
+	if h.openWorktree == nil {
+		return nil
+	}
+	entries, err := worktree.List(h.main.workspace.Root())
+	if err != nil {
+		return nil
+	}
+	return entries
+}
+
+// scope resolves ?wt=<name>. The list is read again on every request, so a
+// removed worktree stops being served at once and is released here.
+func (h *Handler) scope(query url.Values) (*scope, error) {
+	name, err := queryValue(query, "wt", "")
+	if err != nil {
+		return nil, err
+	}
+	if name == "" {
+		return &h.main, nil
+	}
+	if h.openWorktree == nil {
+		return nil, apiError(http.StatusBadRequest, "invalid_parameter", "Worktrees are not enabled")
+	}
+	entries := h.worktreeEntries()
+	entry, ok := worktree.Find(entries, name)
+
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for path, opened := range h.worktrees {
+		if _, listed := findPath(entries, path); !listed {
+			opened.workspace.Close()
+			delete(h.worktrees, path)
+		}
+	}
+	if !ok {
+		return nil, apiError(http.StatusNotFound, "worktree_not_found", "Worktree not found: "+name)
+	}
+	if opened, exists := h.worktrees[entry.Path]; exists {
+		opened.name = entry.Name
+		return opened, nil
+	}
+	work, repository, err := h.openWorktree(entry.Path)
+	if err != nil {
+		return nil, err
+	}
+	opened := &scope{name: entry.Name, workspace: work, repository: repository}
+	h.worktrees[entry.Path] = opened
+	return opened, nil
+}
+
+func findPath(entries []worktree.Entry, path string) (worktree.Entry, bool) {
+	for _, entry := range entries {
+		if entry.Name != "" && entry.Path == path {
+			return entry, true
+		}
+	}
+	return worktree.Entry{}, false
 }
 
 func (h *Handler) ServeHTTP(response http.ResponseWriter, request *http.Request) {
@@ -96,35 +198,41 @@ func (h *Handler) serveAPI(response http.ResponseWriter, request *http.Request) 
 		return
 	}
 
+	current, err := h.scope(query)
+	if err != nil {
+		h.sendError(response, err)
+		return
+	}
+
 	var payload any
 	switch request.URL.Path {
 	case "/api/info":
-		payload, err = h.info(request)
+		payload, err = h.info(request, current)
 	case "/api/tree":
 		var relative string
 		relative, err = queryValue(query, "path", "")
 		if err == nil {
-			payload, err = h.workspace.Tree(relative)
+			payload, err = current.workspace.Tree(relative)
 		}
 	case "/api/file":
 		var relative string
 		relative, err = requiredQueryValue(query, "path")
 		if err == nil {
-			payload, err = h.file(request, relative)
+			payload, err = h.file(request, current, relative)
 		}
 	case "/api/media":
 		var relative string
 		relative, err = requiredQueryValue(query, "path")
 		if err == nil {
-			err = h.sendMedia(response, relative)
+			err = h.sendMedia(response, current, relative)
 			if err == nil {
 				return
 			}
 		}
 	case "/api/search":
-		payload, err = h.search(request, query)
+		payload, err = h.search(request, current, query)
 	case "/api/git/status":
-		payload, err = h.repository.Status(request.Context())
+		payload, err = current.repository.Status(request.Context())
 	case "/api/git/diff":
 		var relative, diffContext string
 		relative, err = requiredQueryValue(query, "path")
@@ -132,19 +240,19 @@ func (h *Handler) serveAPI(response http.ResponseWriter, request *http.Request) 
 			diffContext, err = queryValue(query, "context", "full")
 		}
 		if err == nil {
-			payload, err = h.repository.Diff(request.Context(), relative, diffContext)
+			payload, err = current.repository.Diff(request.Context(), relative, diffContext)
 		}
 	case "/api/git/commits":
 		var limit string
 		limit, err = queryValue(query, "limit", "50")
 		if err == nil {
-			payload, err = h.repository.Commits(request.Context(), limit)
+			payload, err = current.repository.Commits(request.Context(), limit)
 		}
 	case "/api/git/commit":
 		var oid string
 		oid, err = requiredQueryValue(query, "oid")
 		if err == nil {
-			payload, err = h.repository.Commit(request.Context(), oid)
+			payload, err = current.repository.Commit(request.Context(), oid)
 		}
 	case "/api/git/commit-diff":
 		var oid, relative, diffContext string
@@ -156,7 +264,7 @@ func (h *Handler) serveAPI(response http.ResponseWriter, request *http.Request) 
 			diffContext, err = queryValue(query, "context", "full")
 		}
 		if err == nil {
-			payload, err = h.repository.CommitDiff(request.Context(), oid, relative, diffContext)
+			payload, err = current.repository.CommitDiff(request.Context(), oid, relative, diffContext)
 		}
 	default:
 		err = apiError(http.StatusNotFound, "not_found", "Unknown API endpoint: "+request.URL.Path)
@@ -173,19 +281,19 @@ type fileResponse struct {
 	Changes []gitrepo.LineChange `json:"changes"`
 }
 
-func (h *Handler) file(request *http.Request, relative string) (any, error) {
-	file, err := h.workspace.File(relative)
+func (h *Handler) file(request *http.Request, current *scope, relative string) (any, error) {
+	file, err := current.workspace.File(relative)
 	if err != nil || file.Kind != "text" || file.Content == nil {
 		return file, err
 	}
-	info, err := h.repository.Info(request.Context())
+	info, err := current.repository.Info(request.Context())
 	if err != nil {
 		return nil, err
 	}
 	if !info.IsGit {
 		return file, nil
 	}
-	diff, err := h.repository.Diff(request.Context(), file.Path, "full")
+	diff, err := current.repository.Diff(request.Context(), file.Path, "full")
 	if err != nil {
 		return nil, err
 	}
@@ -195,20 +303,29 @@ func (h *Handler) file(request *http.Request, relative string) (any, error) {
 	}, nil
 }
 
-func (h *Handler) info(request *http.Request) (map[string]any, error) {
-	gitInfo, err := h.repository.Info(request.Context())
+func (h *Handler) info(request *http.Request, current *scope) (map[string]any, error) {
+	gitInfo, err := current.repository.Info(request.Context())
 	if err != nil {
 		return nil, err
 	}
-	root := h.workspace.Root()
-	name := filepath.Base(root)
-	return map[string]any{
+	root := current.workspace.Root()
+	name := filepath.Base(h.main.workspace.Root())
+	result := map[string]any{
 		"name": name, "root": root, "path": root, "isGit": gitInfo.IsGit,
 		"gitAvailable": gitInfo.IsGit, "branch": gitInfo.Branch,
-	}, nil
+	}
+	if h.openWorktree != nil {
+		entries := h.worktreeEntries()
+		if entries == nil {
+			entries = []worktree.Entry{}
+		}
+		result["worktree"] = current.name
+		result["worktrees"] = entries
+	}
+	return result, nil
 }
 
-func (h *Handler) search(request *http.Request, query url.Values) (workspace.SearchResult, error) {
+func (h *Handler) search(request *http.Request, current *scope, query url.Values) (workspace.SearchResult, error) {
 	searchQuery, err := requiredQueryValue(query, "q")
 	if err != nil {
 		return workspace.SearchResult{}, err
@@ -225,13 +342,13 @@ func (h *Handler) search(request *http.Request, query url.Values) (workspace.Sea
 	if err != nil {
 		return workspace.SearchResult{}, err
 	}
-	return h.workspace.Search(request.Context(), searchQuery, workspace.SearchOptions{
+	return current.workspace.Search(request.Context(), searchQuery, workspace.SearchOptions{
 		Path: relative, MatchCase: matchCase, WholeWord: wholeWord,
 	})
 }
 
-func (h *Handler) sendMedia(response http.ResponseWriter, relative string) error {
-	media, err := h.workspace.OpenMedia(relative)
+func (h *Handler) sendMedia(response http.ResponseWriter, current *scope, relative string) error {
+	media, err := current.workspace.OpenMedia(relative)
 	if err != nil {
 		return err
 	}

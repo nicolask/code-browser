@@ -1,5 +1,6 @@
-import { setPendingListener } from "./api.js";
-import { focusActiveMode, initSidebar, loadInfo, refreshSidebarState, switchMode } from "./sidebar.js?v=20260727-32";
+import { getWorktree, setPendingListener, setWorktree } from "./api.js";
+import { parseDeepLink } from "./deeplink.js";
+import { focusActiveMode, initSidebar, loadInfo, refreshSidebarState, resetForWorktree, switchMode } from "./sidebar.js?v=20260727-32";
 import {
   initViewer,
   openCommitDiff,
@@ -7,6 +8,7 @@ import {
   openFile,
   openWorkingDiff,
   refreshOpenTabs,
+  reloadTabsForWorktree,
   renderWelcome
 } from "./viewer.js?v=20260727-46";
 
@@ -78,13 +80,28 @@ setPendingListener(function (pending) {
   els.shell.classList.toggle("is-loading", pending > 0);
 });
 
+// Local addition: one instance serves every worktree of the repository.
+// Switching reloads the sidebar and the open tabs from the chosen checkout.
+// fromLink: the address already names the target and must stay as it is.
+async function selectWorktree(name, fromLink) {
+  const next = String(name || "");
+  if (next === getWorktree()) return;
+  setWorktree(next);
+  await Promise.all([
+    resetForWorktree(),
+    reloadTabsForWorktree({ syncLocation: !fromLink })
+  ]);
+}
+
 initSidebar({
   onOpenFile: openFile,
   onOpenWorkingDiff: openWorkingDiff,
-  onOpenCommitDiff: openCommitDiff
+  onOpenCommitDiff: openCommitDiff,
+  onSelectWorktree: function (name) { selectWorktree(name, false); }
 });
 
 initViewer({
+  onWorktreeLink: function (name) { return selectWorktree(name, true); },
   onNavigate: function (mode) {
     switchMode(mode);
     setDrawer(true);
@@ -141,6 +158,10 @@ document.addEventListener("visibilitychange", function () {
 });
 
 renderWelcome();
+// A link to a worktree selects it before anything is loaded, so the first
+// requests already go to the right checkout.
+const initialLink = parseDeepLink(window.location.hash);
+if (initialLink && initialLink.worktree) setWorktree(initialLink.worktree);
 loadInfo().then(function (info) {
   document.title = info && info.name ? `Code Browser - ${info.name}` : "Code Browser";
   switchMode("explorer");

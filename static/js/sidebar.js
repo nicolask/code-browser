@@ -1,4 +1,4 @@
-import { errorMessage, requestJson } from "./api.js";
+import { errorMessage, getWorktree, requestJson } from "./api.js";
 import { createFileIcon } from "./icons.js?v=20260727-14";
 
 const els = {
@@ -7,12 +7,14 @@ const els = {
   searchMode: document.getElementById("search-mode"),
   sidebarContent: document.getElementById("sidebar-content"),
   sidebarRepoName: document.getElementById("sidebar-repo-name"),
-  sidebarRepoPath: document.getElementById("sidebar-repo-path")
+  sidebarRepoPath: document.getElementById("sidebar-repo-path"),
+  worktreeSelect: document.getElementById("worktree-select")
 };
 
 const state = {
   info: null,
   infoError: "",
+  knownWorktrees: [],
   mode: "explorer",
   gitSection: "changes",
   tree: new Map(),
@@ -36,6 +38,7 @@ const state = {
 let onOpenFile = function () {};
 let onOpenWorkingDiff = function () {};
 let onOpenCommitDiff = function () {};
+let onSelectWorktree = function () {};
 
 function valuesMatch(left, right) {
   return JSON.stringify(left) === JSON.stringify(right);
@@ -45,6 +48,10 @@ export function initSidebar(callbacks) {
   onOpenFile = callbacks.onOpenFile;
   onOpenWorkingDiff = callbacks.onOpenWorkingDiff;
   onOpenCommitDiff = callbacks.onOpenCommitDiff;
+  if (typeof callbacks.onSelectWorktree === "function") onSelectWorktree = callbacks.onSelectWorktree;
+  els.worktreeSelect.addEventListener("change", function () {
+    onSelectWorktree(els.worktreeSelect.value);
+  });
   els.explorerMode.addEventListener("click", function () { switchMode("explorer"); });
   els.gitMode.addEventListener("click", function () { switchMode("git"); });
   els.searchMode.addEventListener("click", function () { switchMode("search"); });
@@ -54,11 +61,35 @@ export async function loadInfo() {
   state.infoError = "";
   try {
     state.info = await requestJson("/api/info");
+    if (Array.isArray(state.info.worktrees)) state.knownWorktrees = state.info.worktrees;
   } catch (error) {
+    state.info = null;
     state.infoError = errorMessage(error);
   }
   renderIdentity();
   return state.info;
+}
+
+// Local addition: after the active worktree changed, everything the sidebar
+// holds belongs to the old checkout. Expanded folders and the search query
+// carry over; their contents are loaded again from the new checkout.
+export async function resetForWorktree() {
+  state.tree = new Map();
+  state.gitStatus = null;
+  state.gitStatusError = "";
+  state.commits = null;
+  state.commitsError = "";
+  state.expandedCommits = new Set();
+  state.commitDetails = new Map();
+  state.searchResult = null;
+  state.searchError = "";
+  state.searchRequest += 1;
+  await loadInfo();
+  for (const path of state.expandedDirs) {
+    if (path) loadTree(path);
+  }
+  switchMode(state.mode);
+  if (state.mode === "search" && state.searchQuery) runSearch(state.searchQuery);
 }
 
 export async function refreshSidebarState() {
@@ -70,14 +101,23 @@ export async function refreshSidebarState() {
 
   requests.push((async function () {
     try {
+      const worktree = getWorktree();
       const info = await requestJson("/api/info", { silent: true });
+      if (worktree !== getWorktree()) return;
+      if (Array.isArray(info.worktrees)) state.knownWorktrees = info.worktrees;
       if (!valuesMatch(state.info, info)) {
         state.info = info;
         state.infoError = "";
         identityChanged = true;
       }
-    } catch (_) {
-      // Keep the last usable snapshot during transient polling failures.
+    } catch (error) {
+      // Keep the last usable snapshot during transient polling failures;
+      // a worktree that was removed meanwhile is reported, though.
+      if (error && error.code === "worktree_not_found" && state.info) {
+        state.info = null;
+        state.infoError = errorMessage(error);
+        identityChanged = true;
+      }
     }
   })());
 
@@ -163,6 +203,7 @@ export async function refreshSidebarState() {
 }
 
 function renderIdentity() {
+  renderWorktreeSelect();
   if (!state.info) {
     els.sidebarRepoName.textContent = "Repository";
     els.sidebarRepoPath.textContent = state.infoError || "Repository unavailable";
@@ -173,6 +214,49 @@ function renderIdentity() {
   els.sidebarRepoName.textContent = name;
   els.sidebarRepoPath.textContent = root;
   els.sidebarRepoPath.title = root;
+}
+
+// The list comes from the server (verified worktrees of this repository);
+// the first entry, with an empty name, is the instance root.
+let worktreeSelectSignature = "";
+
+function renderWorktreeSelect() {
+  const select = els.worktreeSelect;
+  const worktrees = state.knownWorktrees || [];
+  const current = getWorktree();
+  const listed = worktrees.some(function (item) { return item.name === current; });
+  if (worktrees.length < 2 && !current) {
+    select.hidden = true;
+    select.replaceChildren();
+    worktreeSelectSignature = "";
+    return;
+  }
+  // Rebuilding the options would close an open dropdown, so it happens only
+  // when the list itself changed; the selected value always follows.
+  const signature = JSON.stringify([worktrees, listed ? "" : current]);
+  if (signature === worktreeSelectSignature) {
+    select.value = current;
+    return;
+  }
+  worktreeSelectSignature = signature;
+  const options = worktrees.map(function (item) {
+    const option = document.createElement("option");
+    option.value = item.name;
+    const label = item.name || `${String(item.path || "").split("/").filter(Boolean).pop() || "Repository"} (main)`;
+    option.textContent = item.branch ? `${label} · ${item.branch}` : label;
+    option.title = item.path || "";
+    return option;
+  });
+  if (!listed) {
+    const option = document.createElement("option");
+    option.value = current;
+    option.textContent = `${current} (removed)`;
+    option.disabled = true;
+    options.push(option);
+  }
+  select.replaceChildren(...options);
+  select.value = current;
+  select.hidden = false;
 }
 
 export function switchMode(mode) {
@@ -205,17 +289,19 @@ export function focusActiveMode() {
 }
 
 async function loadTree(path, force) {
-  const existing = state.tree.get(path);
+  // A worktree switch replaces state.tree; an answer for the old map is dropped.
+  const tree = state.tree;
+  const existing = tree.get(path);
   if (existing && existing.loading) return;
-  state.tree.set(path, { loading: true, entries: force ? [] : (existing && existing.entries) || [], error: "" });
+  tree.set(path, { loading: true, entries: force ? [] : (existing && existing.entries) || [], error: "" });
   renderSidebar();
   try {
     const data = await requestJson(`/api/tree?path=${encodeURIComponent(path)}`);
-    state.tree.set(path, { loading: false, entries: data.entries || [], error: "" });
+    tree.set(path, { loading: false, entries: data.entries || [], error: "" });
   } catch (error) {
-    state.tree.set(path, { loading: false, entries: [], error: errorMessage(error) });
+    tree.set(path, { loading: false, entries: [], error: errorMessage(error) });
   }
-  renderSidebar();
+  if (tree === state.tree) renderSidebar();
 }
 
 function toggleDirectory(path) {
@@ -525,27 +611,37 @@ function updateSearchCollapseAll(button, paths) {
 
 async function loadGitStatus() {
   state.gitStatusError = "";
-  state.gitStatus = { loading: true, entries: [] };
+  const loading = { loading: true, entries: [] };
+  state.gitStatus = loading;
   renderSidebar();
+  let result = null;
+  let message = "";
   try {
-    state.gitStatus = await requestJson("/api/git/status");
+    result = await requestJson("/api/git/status");
   } catch (error) {
-    state.gitStatus = null;
-    state.gitStatusError = errorMessage(error);
+    message = errorMessage(error);
   }
+  if (state.gitStatus !== loading) return;
+  state.gitStatus = result;
+  state.gitStatusError = message;
   renderSidebar();
 }
 
 async function loadCommits() {
   state.commitsError = "";
-  state.commits = { loading: true, commits: [] };
+  const loading = { loading: true, commits: [] };
+  state.commits = loading;
   renderSidebar();
+  let result = null;
+  let message = "";
   try {
-    state.commits = await requestJson("/api/git/commits?limit=50");
+    result = await requestJson("/api/git/commits?limit=50");
   } catch (error) {
-    state.commits = null;
-    state.commitsError = errorMessage(error);
+    message = errorMessage(error);
   }
+  if (state.commits !== loading) return;
+  state.commits = result;
+  state.commitsError = message;
   renderSidebar();
 }
 
