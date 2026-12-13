@@ -572,3 +572,9 @@ button:focus-visible, [tabindex]:focus-visible {
 .markdown-body img { max-width: 100%; }
 .markdown-blocked-image { display: inline-block; padding: 1px 6px; border: 1px dashed var(--border-bright); border-radius: 3px; color: var(--faint); font-size: .85em; }
 @media (max-width: 700px) { .markdown-body { padding: 16px 16px 64px; font-size: 14.5px; } }
+
+/* Local addition: deep links to lines */
+.source-line-numbers span[data-line] { cursor: pointer; }
+.source-line-numbers span[data-line]:hover { color: #9aa3b0; }
+.source-line-numbers .is-link-target { color: var(--focus); background: rgba(90, 169, 250, .16); }
+.line-link-band { position: absolute; left: 0; right: 0; z-index: 0; background: rgba(90, 169, 250, .09); pointer-events: none; }

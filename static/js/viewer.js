@@ -16,6 +16,7 @@ import {
   markdownReady,
   renderMarkdownHtml
 } from "./markdown.js";
+import { formatDeepLink, parseDeepLink } from "./deeplink.js";
 
 const els = {
   shell: document.querySelector(".app-shell"),
@@ -48,6 +49,7 @@ let onNavigate = function () {};
 let onCloseDrawer = function () {};
 let pdfJsPromise = null;
 let activeScrollState = null;
+let lastLocationKey = null;
 
 function valuesMatch(left, right) {
   return JSON.stringify(left) === JSON.stringify(right);
@@ -58,6 +60,8 @@ export function initViewer(callbacks) {
   onCloseDrawer = callbacks.onCloseDrawer;
   els.restoreBars.addEventListener("click", revealChrome);
   els.fileSearchFloating.addEventListener("click", openActiveFileSearch);
+  window.addEventListener("hashchange", openDeepLinkFromLocation);
+  window.addEventListener("popstate", openDeepLinkFromLocation);
   document.addEventListener("keydown", function (event) {
     if ((event.metaKey || event.ctrlKey) && !event.altKey && event.key.toLowerCase() === "f") {
       if (openActiveFileSearch()) event.preventDefault();
@@ -82,17 +86,42 @@ function addOrSelectTab(tab) {
   return tab;
 }
 
+// Opens the file named in location.hash (see deeplink.js). Returns whether
+// the hash held a deep link.
+export function openDeepLinkFromLocation() {
+  const link = parseDeepLink(window.location.hash);
+  if (!link) return false;
+  const key = `file:${link.path}`;
+  const active = state.tabs.find(function (item) { return item.key === state.activeTab; });
+  if (active && active.key === key && formatDeepLink(active.path, active.linkRange) === formatDeepLink(link.path, link.range)) return true;
+  openFile(link.path, basename(link.path), link.range ? link.range.start : undefined, { linkRange: link.range });
+  return true;
+}
+
+function syncLocation(tab) {
+  const link = tab && tab.type === "file" ? formatDeepLink(tab.path, tab.linkRange) : "";
+  const current = window.location.hash;
+  const key = tab ? tab.key : null;
+  if (link !== current && (link || current)) {
+    const url = link || `${window.location.pathname}${window.location.search}`;
+    if (link && current && key !== lastLocationKey) window.history.pushState(null, "", url);
+    else window.history.replaceState(null, "", url);
+  }
+  lastLocationKey = key;
+}
+
 export async function openFile(path, name, target, options) {
   const key = `file:${path}`;
   const targetMatch = target && typeof target === "object" ? target : null;
   const targetLine = targetMatch ? targetMatch.line : target;
   const markdownOptions = options || {};
   const existingTab = state.tabs.find(function (item) { return item.key === key; });
+  if (existingTab && "linkRange" in markdownOptions) existingTab.linkRange = markdownOptions.linkRange || null;
   if (existingTab && markdownOptions.markdownPreview) {
     existingTab.markdownPreview = true;
     existingTab.pendingAnchor = markdownOptions.anchor || null;
   }
-  const tab = addOrSelectTab({ key: key, type: "file", path: path, label: name || basename(path), loading: true, data: null, error: "", targetLine: targetLine, targetMatch: targetMatch, markdownPreview: Boolean(markdownOptions.markdownPreview), pendingAnchor: markdownOptions.anchor || null });
+  const tab = addOrSelectTab({ key: key, type: "file", path: path, label: name || basename(path), loading: true, data: null, error: "", targetLine: targetLine, targetMatch: targetMatch, markdownPreview: Boolean(markdownOptions.markdownPreview), pendingAnchor: markdownOptions.anchor || null, linkRange: markdownOptions.linkRange || null });
   if (!tab.loading || tab.data) {
     closeDrawerOnPhone();
     return;
@@ -273,6 +302,7 @@ function renderMain() {
   resetChrome();
   els.shell.classList.remove("can-search-file");
   const tab = state.tabs.find(function (item) { return item.key === state.activeTab; });
+  syncLocation(tab);
   if (!tab) {
     renderWelcome();
     return;
@@ -382,6 +412,7 @@ function renderFile(tab) {
     const line = index + 1;
     const classes = [];
     if (line === targetLine) classes.push("is-search-target");
+    if (tab.linkRange && line >= tab.linkRange.start && line <= tab.linkRange.end) classes.push("is-link-target");
     (changesByLine.get(line) || []).forEach(function (kind) { classes.push(`source-change-${kind}`); });
     return `<span data-line="${line}"${classes.length ? ` class="${classes.join(" ")}"` : ""}>${line}</span>`;
   }).join("\n");
@@ -399,6 +430,7 @@ function renderFile(tab) {
   const scroller = els.main.querySelector(".code-scroll");
   watchContentScroll(scroller);
   attachFileOverview(scroller, els.main.querySelector(".source-table"), data.changes || []);
+  bindLineLinks(tab, els.main.querySelector(".source-table"));
   els.main.querySelector(".document-search-button").addEventListener("click", function () { openFileSearch(tab, scroller); });
   if (markdownFile) bindMarkdownToggle(tab);
   if (tab.fileSearchOpen) {
@@ -428,6 +460,34 @@ function renderFile(tab) {
       }
     });
   }
+}
+
+// Line numbers act as deep-link anchors: click marks a line, shift-click
+// extends to a range, clicking the single marked line again clears it.
+function bindLineLinks(tab, table) {
+  const gutter = table.querySelector(".source-line-numbers");
+  if (!gutter) return;
+  if (tab.linkRange) {
+    const first = gutter.querySelector(`[data-line="${tab.linkRange.start}"]`);
+    const last = gutter.querySelector(`[data-line="${tab.linkRange.end}"]`) || gutter.lastElementChild;
+    if (first && last) {
+      const band = document.createElement("div");
+      band.className = "line-link-band";
+      band.style.top = `${gutter.offsetTop + first.offsetTop}px`;
+      band.style.height = `${last.offsetTop + last.offsetHeight - first.offsetTop}px`;
+      table.prepend(band);
+    }
+  }
+  gutter.addEventListener("click", function (event) {
+    const span = event.target.closest("[data-line]");
+    if (!span) return;
+    const line = Number(span.dataset.line);
+    const range = tab.linkRange;
+    if (event.shiftKey && range) tab.linkRange = { start: Math.min(range.start, line), end: Math.max(range.start, line) };
+    else if (range && range.start === line && range.end === line) tab.linkRange = null;
+    else tab.linkRange = { start: line, end: line };
+    renderMainPreservingView();
+  });
 }
 
 function markdownToggle(active) {

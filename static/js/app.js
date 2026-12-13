@@ -3,6 +3,7 @@ import { focusActiveMode, initSidebar, loadInfo, refreshSidebarState, switchMode
 import {
   initViewer,
   openCommitDiff,
+  openDeepLinkFromLocation,
   openFile,
   openWorkingDiff,
   refreshOpenTabs,
@@ -143,6 +144,7 @@ renderWelcome();
 loadInfo().then(function (info) {
   document.title = info && info.name ? `Code Browser - ${info.name}` : "Code Browser";
   switchMode("explorer");
+  openDeepLinkFromLocation();
 }).finally(function () {
   refreshEnabled = true;
   scheduleRefresh(REFRESH_INTERVAL);

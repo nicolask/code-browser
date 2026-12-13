@@ -39,6 +39,7 @@ var staticRoutes = map[string]staticAsset{
 	"/style.css":                {path: "style.css", contentType: "text/css; charset=utf-8"},
 	"/static/style.css":         {path: "style.css", contentType: "text/css; charset=utf-8"},
 	"/static/js/api.js":         {path: "js/api.js", contentType: "text/javascript; charset=utf-8"},
+	"/static/js/deeplink.js":    {path: "js/deeplink.js", contentType: "text/javascript; charset=utf-8"},
 	"/static/js/app.js":         {path: "js/app.js", contentType: "text/javascript; charset=utf-8"},
 	"/static/js/highlighter.js": {path: "js/highlighter.js", contentType: "text/javascript; charset=utf-8"},
 	"/static/js/icons.js":       {path: "js/icons.js", contentType: "text/javascript; charset=utf-8"},

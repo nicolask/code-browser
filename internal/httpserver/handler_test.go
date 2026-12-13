@@ -138,6 +138,7 @@ func TestStaticRouteAllowlist(t *testing.T) {
 		"/code-lens-v4-180.png":     "image/png",
 		"/style.css":                "text/css",
 		"/static/js/api.js":         "javascript",
+		"/static/js/deeplink.js":    "javascript",
 		"/static/js/app.js":         "javascript",
 		"/static/js/highlighter.js": "javascript",
 		"/static/js/icons.js":       "javascript",
