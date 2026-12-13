@@ -121,6 +121,10 @@ Diff2Html is copyright Rodrigo Fernandes and licensed under the MIT license. Its
 
 PDF.js `6.1.200` is copyright Mozilla Foundation and contributors and licensed under the Apache License 2.0. Only its minified display runtime and worker are bundled; the complete license text is retained in `static/vendor/pdfjs/LICENSE`.
 
+markdown-it `15.0.3` is copyright Vitaly Puzrin and Alex Kocharin and licensed under the MIT license. Only its standalone browser ES module is bundled; the license text is retained in `static/vendor/markdown-it/LICENSE`.
+
+DOMPurify `3.5.1` is copyright Cure53 and other contributors and dual-licensed under the Apache License 2.0 and the Mozilla Public License 2.0. Only its ES module build is bundled; the license text is retained in `static/vendor/dompurify/LICENSE`.
+
 ## Tests
 
 ```sh

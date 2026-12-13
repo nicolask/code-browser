@@ -7,6 +7,15 @@ import {
   highlightLanguageFor,
   highlightSource
 } from "./highlighter.js";
+import {
+  enhanceMarkdown,
+  ensureMarkdown,
+  headingSlug,
+  isMarkdownPath,
+  markdownLoadError,
+  markdownReady,
+  renderMarkdownHtml
+} from "./markdown.js";
 
 const els = {
   shell: document.querySelector(".app-shell"),
@@ -73,11 +82,17 @@ function addOrSelectTab(tab) {
   return tab;
 }
 
-export async function openFile(path, name, target) {
+export async function openFile(path, name, target, options) {
   const key = `file:${path}`;
   const targetMatch = target && typeof target === "object" ? target : null;
   const targetLine = targetMatch ? targetMatch.line : target;
-  const tab = addOrSelectTab({ key: key, type: "file", path: path, label: name || basename(path), loading: true, data: null, error: "", targetLine: targetLine, targetMatch: targetMatch });
+  const markdownOptions = options || {};
+  const existingTab = state.tabs.find(function (item) { return item.key === key; });
+  if (existingTab && markdownOptions.markdownPreview) {
+    existingTab.markdownPreview = true;
+    existingTab.pendingAnchor = markdownOptions.anchor || null;
+  }
+  const tab = addOrSelectTab({ key: key, type: "file", path: path, label: name || basename(path), loading: true, data: null, error: "", targetLine: targetLine, targetMatch: targetMatch, markdownPreview: Boolean(markdownOptions.markdownPreview), pendingAnchor: markdownOptions.anchor || null });
   if (!tab.loading || tab.data) {
     closeDrawerOnPhone();
     return;
@@ -350,6 +365,12 @@ function renderFile(tab) {
     renderMedia(tab, data);
     return;
   }
+  const markdownFile = isMarkdownPath(data.path || tab.path);
+  if (markdownFile && Number.isInteger(tab.targetLine) && tab.targetLine) tab.markdownPreview = false;
+  if (markdownFile && tab.markdownPreview) {
+    renderMarkdownPreview(tab, data);
+    return;
+  }
   const content = normalizedSource(data.content);
   const language = highlightLanguageFor(data.language, data.path || tab.path);
   const needsLanguage = Boolean(language && (!window.hljs || !window.hljs.getLanguage(language)));
@@ -367,7 +388,7 @@ function renderFile(tab) {
   els.shell.classList.add("can-search-file");
   els.main.innerHTML = `
     <div class="document-view">
-      <div class="document-bar">${breadcrumb(data.path || tab.path)}<span class="document-size">${escapeHtml(formatBytes(data.size))}</span><button class="document-search-button" type="button" aria-label="Find in file" title="Find in file"><svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="8.5" cy="8.5" r="5"/><path d="m12.5 12.5 4 4"/></svg></button></div>
+      <div class="document-bar">${breadcrumb(data.path || tab.path)}<span class="document-size">${escapeHtml(formatBytes(data.size))}</span>${markdownFile ? markdownToggle(false) : ""}<button class="document-search-button" type="button" aria-label="Find in file" title="Find in file"><svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="8.5" cy="8.5" r="5"/><path d="m12.5 12.5 4 4"/></svg></button></div>
       <div class="code-scroll" tabindex="0" aria-label="Read-only source code for ${escapeHtml(data.path || tab.path)}">
         <div class="source-table">
           <pre class="source-line-numbers" aria-hidden="true">${lineNumbers}</pre>
@@ -379,6 +400,7 @@ function renderFile(tab) {
   watchContentScroll(scroller);
   attachFileOverview(scroller, els.main.querySelector(".source-table"), data.changes || []);
   els.main.querySelector(".document-search-button").addEventListener("click", function () { openFileSearch(tab, scroller); });
+  if (markdownFile) bindMarkdownToggle(tab);
   if (tab.fileSearchOpen) {
     const refocus = Boolean(tab.refocusFileSearch);
     tab.refocusFileSearch = false;
@@ -408,6 +430,80 @@ function renderFile(tab) {
   }
 }
 
+function markdownToggle(active) {
+  const label = active ? "Show source" : "Show Markdown preview";
+  return `<button class="document-mode-button${active ? " is-active" : ""}" type="button" aria-pressed="${active}" aria-label="${label}" title="${label}">Preview</button>`;
+}
+
+function bindMarkdownToggle(tab) {
+  const button = els.main.querySelector(".document-mode-button");
+  if (!button) return;
+  button.addEventListener("click", function () {
+    tab.markdownPreview = !tab.markdownPreview;
+    tab.fileSearchOpen = false;
+    renderMain();
+  });
+}
+
+function mediaUrlFor(path) {
+  return `/api/media?path=${encodeURIComponent(path)}`;
+}
+
+function renderMarkdownPreview(tab, data) {
+  const path = data.path || tab.path;
+  const shell = function (body) {
+    return `
+    <div class="document-view markdown-document-view">
+      <div class="document-bar">${breadcrumb(path)}<span class="document-size">${escapeHtml(formatBytes(data.size))}</span>${markdownToggle(true)}</div>
+      <div class="code-scroll markdown-scroll" tabindex="0" aria-label="Markdown preview of ${escapeHtml(path)}">${body}</div>
+    </div>`;
+  };
+
+  if (!markdownReady()) {
+    els.main.innerHTML = shell('<div class="content-state"><div><span class="state-dot" aria-hidden="true"></span>Rendering Markdown...</div></div>');
+    bindMarkdownToggle(tab);
+    ensureMarkdown().then(function () {
+      if (state.activeTab === tab.key && tab.markdownPreview) renderMain();
+    }, function (error) {
+      if (state.activeTab !== tab.key || !tab.markdownPreview) return;
+      const scroller = els.main.querySelector(".markdown-scroll");
+      if (scroller) scroller.innerHTML = markdownLoadError(error);
+    });
+    return;
+  }
+
+  const content = String(data.content || "");
+  if (!tab.markdownCache || tab.markdownCache.content !== content) {
+    tab.markdownCache = { content: content, html: renderMarkdownHtml(content) };
+  }
+  els.main.innerHTML = shell('<article class="markdown-body"></article>');
+  bindMarkdownToggle(tab);
+  const scroller = els.main.querySelector(".markdown-scroll");
+  const article = scroller.querySelector(".markdown-body");
+  // Parse into an inert template first: images in a template never load, so
+  // remote sources are replaced before the browser could fetch them.
+  const template = document.createElement("template");
+  template.innerHTML = tab.markdownCache.html;
+
+  const scrollToAnchor = function (id) {
+    const target = Array.prototype.find.call(article.querySelectorAll("[id]"), function (element) { return element.id === id; });
+    if (target) target.scrollIntoView({ block: "start" });
+  };
+  enhanceMarkdown(template.content, path, mediaUrlFor, {
+    openFile: function (targetPath, fragment) {
+      openFile(targetPath, basename(targetPath), undefined, isMarkdownPath(targetPath) ? { markdownPreview: true, anchor: fragment } : undefined);
+    },
+    scrollToAnchor: scrollToAnchor
+  });
+  article.appendChild(template.content);
+  watchContentScroll(scroller);
+  if (tab.pendingAnchor) {
+    const anchor = tab.pendingAnchor;
+    tab.pendingAnchor = null;
+    requestAnimationFrame(function () { scrollToAnchor(`user-content-${headingSlug(anchor)}`); });
+  }
+}
+
 function fileChangesByLine(changes) {
   const byLine = new Map();
   (changes || []).forEach(function (change) {
@@ -431,7 +527,7 @@ function scrollToLine(scroller, line, focus) {
 
 function activeSearchableTab() {
   const tab = state.tabs.find(function (item) { return item.key === state.activeTab; });
-  return tab && tab.type === "file" && tab.data && tab.data.kind === "text" ? tab : null;
+  return tab && tab.type === "file" && tab.data && tab.data.kind === "text" && !tab.markdownPreview ? tab : null;
 }
 
 function openActiveFileSearch() {
@@ -837,7 +933,8 @@ async function loadPdfJs() {
 async function pdfDocumentFor(tab, url) {
   if (!tab.pdfDocumentPromise) {
     const pdfjs = await loadPdfJs();
-    tab.pdfLoadingTask = pdfjs.getDocument({ url: url });
+    // isEvalSupported: false keeps PDF.js within the page CSP (no new Function).
+    tab.pdfLoadingTask = pdfjs.getDocument({ url: url, isEvalSupported: false });
     tab.pdfDocumentPromise = tab.pdfLoadingTask.promise;
   }
   return tab.pdfDocumentPromise;

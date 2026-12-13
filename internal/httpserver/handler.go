@@ -42,17 +42,29 @@ var staticRoutes = map[string]staticAsset{
 	"/static/js/app.js":         {path: "js/app.js", contentType: "text/javascript; charset=utf-8"},
 	"/static/js/highlighter.js": {path: "js/highlighter.js", contentType: "text/javascript; charset=utf-8"},
 	"/static/js/icons.js":       {path: "js/icons.js", contentType: "text/javascript; charset=utf-8"},
+	"/static/js/markdown.js":    {path: "js/markdown.js", contentType: "text/javascript; charset=utf-8"},
 	"/static/js/sidebar.js":     {path: "js/sidebar.js", contentType: "text/javascript; charset=utf-8"},
 	"/static/js/viewer.js":      {path: "js/viewer.js", contentType: "text/javascript; charset=utf-8"},
-	"/static/vendor/highlightjs/highlight.min.js":       {path: "vendor/highlightjs/highlight.min.js", contentType: "text/javascript; charset=utf-8"},
-	"/static/vendor/highlightjs/cmake.min.js":           {path: "vendor/highlightjs/cmake.min.js", contentType: "text/javascript; charset=utf-8"},
-	"/static/vendor/diff2html/diff2html-ui-base.min.js": {path: "vendor/diff2html/diff2html-ui-base.min.js", contentType: "text/javascript; charset=utf-8"},
-	"/static/vendor/diff2html/diff2html.min.css":        {path: "vendor/diff2html/diff2html.min.css", contentType: "text/css; charset=utf-8"},
-	"/static/vendor/pdfjs/pdf.min.mjs":                  {path: "vendor/pdfjs/pdf.min.mjs", contentType: "text/javascript; charset=utf-8"},
-	"/static/vendor/pdfjs/pdf.worker.min.mjs":           {path: "vendor/pdfjs/pdf.worker.min.mjs", contentType: "text/javascript; charset=utf-8"},
-	"/static/vendor/seti/seti.woff":                     {path: "vendor/seti/seti.woff", contentType: "font/woff"},
-	"/static/vendor/seti/vs-seti-icon-theme.json":       {path: "vendor/seti/vs-seti-icon-theme.json", contentType: "application/json"},
+	"/static/vendor/highlightjs/highlight.min.js":        {path: "vendor/highlightjs/highlight.min.js", contentType: "text/javascript; charset=utf-8"},
+	"/static/vendor/highlightjs/cmake.min.js":            {path: "vendor/highlightjs/cmake.min.js", contentType: "text/javascript; charset=utf-8"},
+	"/static/vendor/diff2html/diff2html-ui-base.min.js":  {path: "vendor/diff2html/diff2html-ui-base.min.js", contentType: "text/javascript; charset=utf-8"},
+	"/static/vendor/diff2html/diff2html.min.css":         {path: "vendor/diff2html/diff2html.min.css", contentType: "text/css; charset=utf-8"},
+	"/static/vendor/markdown-it/markdown-it.esm.min.mjs": {path: "vendor/markdown-it/markdown-it.esm.min.mjs", contentType: "text/javascript; charset=utf-8"},
+	"/static/vendor/dompurify/purify.es.mjs":             {path: "vendor/dompurify/purify.es.mjs", contentType: "text/javascript; charset=utf-8"},
+	"/static/vendor/pdfjs/pdf.min.mjs":                   {path: "vendor/pdfjs/pdf.min.mjs", contentType: "text/javascript; charset=utf-8"},
+	"/static/vendor/pdfjs/pdf.worker.min.mjs":            {path: "vendor/pdfjs/pdf.worker.min.mjs", contentType: "text/javascript; charset=utf-8"},
+	"/static/vendor/seti/seti.woff":                      {path: "vendor/seti/seti.woff", contentType: "font/woff"},
+	"/static/vendor/seti/vs-seti-icon-theme.json":        {path: "vendor/seti/vs-seti-icon-theme.json", contentType: "application/json"},
 }
+
+// PageContentSecurityPolicy is a local hardening of the application page:
+// only same-origin scripts, no eval, no remote images, fonts or connections,
+// and no framing. Rendered repository content (Markdown preview) therefore
+// cannot load anything from outside localhost even if it slipped past the
+// sanitizer.
+const PageContentSecurityPolicy = "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; " +
+	"img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; worker-src 'self' blob:; " +
+	"manifest-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; object-src 'none'"
 
 func New(workspace *workspace.Workspace, repository *gitrepo.Repository) *Handler {
 	return &Handler{workspace: workspace, repository: repository}
@@ -250,6 +262,11 @@ func (h *Handler) serveStatic(response http.ResponseWriter, request *http.Reques
 	}
 	response.Header().Set("Content-Type", asset.contentType)
 	response.Header().Set("Cache-Control", "no-store")
+	if strings.HasPrefix(asset.contentType, "text/html") {
+		response.Header().Set("Content-Security-Policy", PageContentSecurityPolicy)
+		response.Header().Set("X-Content-Type-Options", "nosniff")
+		response.Header().Set("Referrer-Policy", "no-referrer")
+	}
 	http.ServeContent(response, request, asset.path, time.Time{}, bytes.NewReader(data))
 }
 

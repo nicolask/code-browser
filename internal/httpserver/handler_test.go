@@ -141,16 +141,19 @@ func TestStaticRouteAllowlist(t *testing.T) {
 		"/static/js/app.js":         "javascript",
 		"/static/js/highlighter.js": "javascript",
 		"/static/js/icons.js":       "javascript",
-		"/static/js/sidebar.js":     "javascript",
-		"/static/js/viewer.js":      "javascript",
-		"/static/vendor/highlightjs/highlight.min.js":       "javascript",
-		"/static/vendor/highlightjs/cmake.min.js":           "javascript",
-		"/static/vendor/diff2html/diff2html-ui-base.min.js": "javascript",
-		"/static/vendor/diff2html/diff2html.min.css":        "text/css",
-		"/static/vendor/pdfjs/pdf.min.mjs":                  "javascript",
-		"/static/vendor/pdfjs/pdf.worker.min.mjs":           "javascript",
-		"/static/vendor/seti/seti.woff":                     "font/woff",
-		"/static/vendor/seti/vs-seti-icon-theme.json":       "application/json",
+		"/static/js/markdown.js":    "javascript",
+		"/static/vendor/markdown-it/markdown-it.esm.min.mjs": "javascript",
+		"/static/vendor/dompurify/purify.es.mjs":             "javascript",
+		"/static/js/sidebar.js":                              "javascript",
+		"/static/js/viewer.js":                               "javascript",
+		"/static/vendor/highlightjs/highlight.min.js":        "javascript",
+		"/static/vendor/highlightjs/cmake.min.js":            "javascript",
+		"/static/vendor/diff2html/diff2html-ui-base.min.js":  "javascript",
+		"/static/vendor/diff2html/diff2html.min.css":         "text/css",
+		"/static/vendor/pdfjs/pdf.min.mjs":                   "javascript",
+		"/static/vendor/pdfjs/pdf.worker.min.mjs":            "javascript",
+		"/static/vendor/seti/seti.woff":                      "font/woff",
+		"/static/vendor/seti/vs-seti-icon-theme.json":        "application/json",
 	}
 	for route, contentType := range routes {
 		response := get(t, server.URL+route)
@@ -169,6 +172,36 @@ func TestStaticRouteAllowlist(t *testing.T) {
 		if response.StatusCode != http.StatusNotFound {
 			t.Errorf("GET %s: status=%d, want 404", route, response.StatusCode)
 		}
+	}
+}
+
+func TestPageContentSecurityPolicy(t *testing.T) {
+	server, _ := newTestServer(t)
+	for _, route := range []string{"/", "/index.html"} {
+		response := get(t, server.URL+route)
+		response.Body.Close()
+		policy := response.Header.Get("Content-Security-Policy")
+		if policy != PageContentSecurityPolicy {
+			t.Errorf("GET %s: csp=%q", route, policy)
+		}
+		if response.Header.Get("Referrer-Policy") != "no-referrer" {
+			t.Errorf("GET %s: referrer-policy=%q", route, response.Header.Get("Referrer-Policy"))
+		}
+	}
+	for _, directive := range []string{"script-src 'self';", "img-src 'self' data: blob:;", "connect-src 'self';", "frame-ancestors 'none'"} {
+		if !strings.Contains(PageContentSecurityPolicy, directive) {
+			t.Errorf("csp lacks %q", directive)
+		}
+	}
+	for _, forbidden := range []string{"unsafe-eval", "http:", "https:", "*"} {
+		if strings.Contains(PageContentSecurityPolicy, forbidden) {
+			t.Errorf("csp contains %q", forbidden)
+		}
+	}
+	response := get(t, server.URL+"/static/js/app.js")
+	response.Body.Close()
+	if response.Header.Get("Content-Security-Policy") != "" {
+		t.Errorf("script asset unexpectedly carries the page csp")
 	}
 }
 
