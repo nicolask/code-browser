@@ -52,6 +52,8 @@ let pdfJsPromise = null;
 let activeScrollState = null;
 let lastLocationKey = null;
 let holdLocation = false;
+// The last blame choice carries over to files opened afterwards.
+let blameDefault = false;
 
 function valuesMatch(left, right) {
   return JSON.stringify(left) === JSON.stringify(right);
@@ -162,7 +164,7 @@ export async function openFile(path, name, target, options) {
     existingTab.markdownPreview = true;
     existingTab.pendingAnchor = markdownOptions.anchor || null;
   }
-  const tab = addOrSelectTab({ key: key, type: "file", path: path, label: name || basename(path), loading: true, data: null, error: "", targetLine: targetLine, targetMatch: targetMatch, markdownPreview: Boolean(markdownOptions.markdownPreview), pendingAnchor: markdownOptions.anchor || null, linkRange: markdownOptions.linkRange || null });
+  const tab = addOrSelectTab({ key: key, type: "file", path: path, label: name || basename(path), loading: true, data: null, error: "", targetLine: targetLine, targetMatch: targetMatch, markdownPreview: Boolean(markdownOptions.markdownPreview), pendingAnchor: markdownOptions.anchor || null, linkRange: markdownOptions.linkRange || null, blameOn: blameDefault });
   if (!tab.loading || tab.data) {
     closeDrawerOnPhone();
     return;
@@ -201,6 +203,7 @@ async function loadTab(tab, force) {
   if (state.activeTab === tab.key) renderMain();
   try {
     tab.data = await requestJson(tabRequestUrl(tab));
+    tab.blame = null;
     tab.missing = false;
     if (tab.data.name) tab.label = tab.data.name;
   } catch (error) {
@@ -234,6 +237,7 @@ export async function refreshOpenTabs() {
       if (!changed) return;
       if (tab.data && tab.data.kind === "pdf") releasePdfTab(tab);
       tab.data = data;
+      tab.blame = null;
       tab.error = "";
       tab.missing = false;
       if (data.name) tab.label = data.name;
@@ -465,12 +469,17 @@ function renderFile(tab) {
     (changesByLine.get(line) || []).forEach(function (kind) { classes.push(`source-change-${kind}`); });
     return `<span data-line="${line}"${classes.length ? ` class="${classes.join(" ")}"` : ""}>${line}</span>`;
   }).join("\n");
+  // Blame needs Git: the file answer carries change markers only in a repository.
+  const canBlame = Array.isArray(data.changes) && !tab.missing;
+  const showBlame = canBlame && Boolean(tab.blameOn);
+  if (showBlame) ensureBlame(tab);
   els.shell.classList.add("can-search-file");
   els.main.innerHTML = `
     <div class="document-view">
-      <div class="document-bar">${breadcrumb(data.path || tab.path)}<span class="document-size">${escapeHtml(formatBytes(data.size))}</span>${markdownFile ? markdownToggle(false) : ""}<button class="document-search-button" type="button" aria-label="Find in file" title="Find in file"><svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="8.5" cy="8.5" r="5"/><path d="m12.5 12.5 4 4"/></svg></button></div>
+      <div class="document-bar">${breadcrumb(data.path || tab.path)}<span class="document-size">${escapeHtml(formatBytes(data.size))}</span>${markdownFile ? markdownToggle(false) : ""}${canBlame ? blameToggle(showBlame) : ""}<button class="document-search-button" type="button" aria-label="Find in file" title="Find in file"><svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="8.5" cy="8.5" r="5"/><path d="m12.5 12.5 4 4"/></svg></button></div>
       <div class="code-scroll" tabindex="0" aria-label="Read-only source code for ${escapeHtml(data.path || tab.path)}">
-        <div class="source-table">
+        <div class="source-table${showBlame ? " has-blame" : ""}">
+          ${showBlame ? blameColumn(tab, content.split("\n").length) : ""}
           <pre class="source-line-numbers" aria-hidden="true">${lineNumbers}</pre>
           <pre class="source-code"><code class="hljs">${highlighted || " "}</code></pre>
         </div>
@@ -480,6 +489,7 @@ function renderFile(tab) {
   watchContentScroll(scroller);
   attachFileOverview(scroller, els.main.querySelector(".source-table"), data.changes || []);
   bindLineLinks(tab, els.main.querySelector(".source-table"));
+  if (canBlame) bindBlame(tab);
   els.main.querySelector(".document-search-button").addEventListener("click", function () { openFileSearch(tab, scroller); });
   if (markdownFile) bindMarkdownToggle(tab);
   if (tab.fileSearchOpen) {
@@ -539,13 +549,89 @@ function bindLineLinks(tab, table) {
   });
 }
 
+function blameToggle(active) {
+  const label = active ? "Hide blame" : "Show who changed each line last";
+  return `<button class="document-mode-button blame-toggle${active ? " is-active" : ""}" type="button" aria-pressed="${active}" aria-label="${label}" title="${label}">Blame</button>`;
+}
+
+function blameUrl(tab) {
+  return withWorktree(`/api/git/blame?path=${encodeURIComponent(tab.path)}`);
+}
+
+// Loads the blame of the open file once per file version. The answer is kept
+// only while it still matches the tab's file and worktree.
+function ensureBlame(tab) {
+  const url = blameUrl(tab);
+  if (tab.blame && tab.blame.url === url) return;
+  const request = { url: url, loading: true, data: null, error: "" };
+  tab.blame = request;
+  requestJson(url, { silent: true }).then(function (data) {
+    request.data = data;
+  }, function (error) {
+    request.error = errorMessage(error);
+  }).finally(function () {
+    request.loading = false;
+    if (tab.blame === request && state.activeTab === tab.key && tab.blameOn) renderMainPreservingView();
+  });
+}
+
+function blameColumn(tab, lineCount) {
+  const blame = tab.blame || { loading: true };
+  if (blame.loading || blame.error || !blame.data) {
+    const message = blame.loading ? "Loading blame..." : `Blame failed: ${blame.error || "no data"}`;
+    return `<div class="source-blame" aria-label="Blame"><div class="source-blame-row is-range-start${blame.loading ? "" : " is-error"}" title="${escapeHtml(message)}">${escapeHtml(message)}</div></div>`;
+  }
+  const data = blame.data;
+  const rows = [];
+  (data.ranges || []).forEach(function (range, index) {
+    const commit = range.oid ? (data.commits || {})[range.oid] : null;
+    const shade = index % 2 ? " is-odd" : "";
+    for (let offset = 0; offset < range.count; offset++) {
+      if (offset) {
+        rows.push(`<div class="source-blame-row${shade}${range.oid ? "" : " is-uncommitted"}"></div>`);
+        continue;
+      }
+      if (!commit) {
+        rows.push(`<div class="source-blame-row is-range-start is-uncommitted${shade}" title="Not committed yet">Not committed</div>`);
+        continue;
+      }
+      const day = String(commit.date || "").slice(0, 10);
+      const title = `${commit.shortOid} ${commit.subject}\n${commit.author}, ${day} (${commit.relativeDate})`;
+      rows.push(`<div class="source-blame-row is-range-start${shade}"><button class="blame-commit" type="button" data-oid="${escapeHtml(range.oid)}" title="${escapeHtml(title)}"><span class="blame-date">${escapeHtml(day)}</span><span class="blame-author">${escapeHtml(commit.author)}</span><span class="blame-subject">${escapeHtml(commit.subject)}</span></button></div>`);
+    }
+  });
+  // A file that changed after the blame was taken keeps its height aligned.
+  for (let line = rows.length; line < lineCount; line++) rows.push('<div class="source-blame-row"></div>');
+  return `<div class="source-blame" aria-label="Blame">${rows.slice(0, lineCount).join("")}</div>`;
+}
+
+function bindBlame(tab) {
+  const toggle = els.main.querySelector(".blame-toggle");
+  if (toggle) {
+    toggle.addEventListener("click", function () {
+      tab.blameOn = !tab.blameOn;
+      blameDefault = tab.blameOn;
+      renderMainPreservingView();
+    });
+  }
+  const column = els.main.querySelector(".source-blame");
+  if (!column) return;
+  column.addEventListener("click", function (event) {
+    const button = event.target.closest(".blame-commit");
+    if (!button || !tab.blame || !tab.blame.data) return;
+    const oid = button.dataset.oid;
+    const commit = (tab.blame.data.commits || {})[oid] || {};
+    openCommitDiff({ oid: oid, shortOid: commit.shortOid }, tab.path);
+  });
+}
+
 function markdownToggle(active) {
   const label = active ? "Show source" : "Show Markdown preview";
   return `<button class="document-mode-button${active ? " is-active" : ""}" type="button" aria-pressed="${active}" aria-label="${label}" title="${label}">Preview</button>`;
 }
 
 function bindMarkdownToggle(tab) {
-  const button = els.main.querySelector(".document-mode-button");
+  const button = els.main.querySelector(".document-mode-button:not(.blame-toggle)");
   if (!button) return;
   button.addEventListener("click", function () {
     tab.markdownPreview = !tab.markdownPreview;

@@ -147,3 +147,41 @@ func TestWorktreeParameterNeedsOption(t *testing.T) {
 		t.Fatalf("info without option = %#v", info)
 	}
 }
+
+func TestWorktreeBlame(t *testing.T) {
+	server, _, _ := newWorktreeServer(t)
+
+	blame := decodeJSON(t, get(t, server.URL+"/api/git/blame?path=f.txt"))
+	ranges, ok := blame["ranges"].([]any)
+	if !ok || len(ranges) != 1 || blame["lines"] != float64(1) {
+		t.Fatalf("main blame = %#v", blame)
+	}
+	committed := ranges[0].(map[string]any)["oid"].(string)
+	commits := blame["commits"].(map[string]any)
+	if committed == "" || commits[committed].(map[string]any)["subject"] != "init" {
+		t.Fatalf("main blame commits = %#v", blame)
+	}
+
+	blame = decodeJSON(t, get(t, server.URL+"/api/git/blame?path=f.txt&wt=feature"))
+	ranges = blame["ranges"].([]any)
+	if len(ranges) != 1 || ranges[0].(map[string]any)["oid"] != "" || len(blame["commits"].(map[string]any)) != 0 {
+		t.Fatalf("worktree blame should mark the modified line: %#v", blame)
+	}
+	blame = decodeJSON(t, get(t, server.URL+"/api/git/blame?path=new.txt&wt=feature"))
+	if ranges = blame["ranges"].([]any); len(ranges) != 1 || ranges[0].(map[string]any)["oid"] != "" {
+		t.Fatalf("untracked worktree file = %#v", blame)
+	}
+
+	for target, status := range map[string]int{
+		"/api/git/blame":                       http.StatusBadRequest,
+		"/api/git/blame?path=new.txt":          http.StatusNotFound,
+		"/api/git/blame?path=../x":             http.StatusForbidden,
+		"/api/git/blame?path=f.txt&wt=missing": http.StatusNotFound,
+	} {
+		response := get(t, server.URL+target)
+		response.Body.Close()
+		if response.StatusCode != status {
+			t.Errorf("%s status = %d, want %d", target, response.StatusCode, status)
+		}
+	}
+}

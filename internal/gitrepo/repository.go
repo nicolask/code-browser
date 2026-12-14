@@ -93,6 +93,7 @@ type backend interface {
 	commit(context.Context, string) (CommitDetail, error)
 	commitDiff(context.Context, string, string, string) (DiffResult, error)
 	searchCandidates(context.Context) ([]string, error)
+	blame(context.Context, string) (BlameResult, error)
 }
 
 // Repository provides read-only Git operations through the selected backend.
@@ -181,6 +182,14 @@ func (r *Repository) Commit(ctx context.Context, oid string) (CommitDetail, erro
 func (r *Repository) CommitDiff(ctx context.Context, oid, relativePath, diffContext string) (DiffResult, error) {
 	return callBackend(ctx, r.name, func(operationContext context.Context) (DiffResult, error) {
 		return r.backend.commitDiff(operationContext, oid, relativePath, diffContext)
+	})
+}
+
+// Blame attributes each line of the working file to the commit that last
+// changed it; lines that differ from HEAD are reported as not committed.
+func (r *Repository) Blame(ctx context.Context, relativePath string) (BlameResult, error) {
+	return callBackend(ctx, r.name, func(operationContext context.Context) (BlameResult, error) {
+		return r.backend.blame(operationContext, relativePath)
 	})
 }
 

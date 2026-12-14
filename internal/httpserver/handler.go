@@ -248,6 +248,12 @@ func (h *Handler) serveAPI(response http.ResponseWriter, request *http.Request) 
 		if err == nil {
 			payload, err = current.repository.Commits(request.Context(), limit)
 		}
+	case "/api/git/blame":
+		var relative string
+		relative, err = requiredQueryValue(query, "path")
+		if err == nil {
+			payload, err = current.repository.Blame(request.Context(), relative)
+		}
 	case "/api/git/commit":
 		var oid string
 		oid, err = requiredQueryValue(query, "oid")
